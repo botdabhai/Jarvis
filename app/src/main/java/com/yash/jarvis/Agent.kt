@@ -1,3 +1,4 @@
+
 package com.yash.jarvis
 
 import android.content.Context
@@ -9,158 +10,275 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object Agent {
+
     private const val MODEL = "gemini-2.5-flash"
 
-    private const val SYSTEM = """You control an Android phone for the user. You get his spoken command, 
-what you did so far, and the current screen as text. Reply with ONE JSON object only, no other text.
-Actions:
+    private const val API_URL =
+        "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
+
+    private const val SYSTEM = """
+You control an Android phone for the user.
+You receive a spoken command, completed actions, and the current screen text.
+Reply with exactly one JSON object and no extra text.
+
+Supported actions:
 {"a":"open_app","name":"WhatsApp"}
 {"a":"tap","text":"visible text of a button"}
 {"a":"type","text":"words to type in the focused input"}
 {"a":"enter"}
-{"a":"scroll","dir":"down" or "up"}
-{"a":"back"}  {"a":"home"}
+{"a":"scroll","dir":"down"}
+{"a":"scroll","dir":"up"}
+{"a":"back"}
+{"a":"home"}
 {"a":"alarm","hour":7,"minute":30,"label":"wake up"}
-{"a":"volume","dir":"up" or "down"}
-{"a":"media","cmd":"play" or "pause" or "next" or "previous"}
+{"a":"volume","dir":"up"}
+{"a":"volume","dir":"down"}
+{"a":"media","cmd":"play"}
+{"a":"media","cmd":"pause"}
+{"a":"media","cmd":"next"}
+{"a":"media","cmd":"previous"}
 {"a":"done","say":"short summary"}
-The user speaks Hindi, English or a mix. Take the fewest steps. Never send a message, pay, or delete 
-unless the user clearly asked. When the task is finished reply with done."""
+
+Understand Hindi, English and Hinglish.
+Choose the fewest steps necessary.
+Use only supported actions.
+Never send messages, make payments, or delete anything unless
+the user clearly requested it.
+When finished, return a done action.
+"""
 
     fun run(ctx: Context, command: String) {
-        val key = ctx.getSharedPreferences("p", Context.MODE_PRIVATE).getString("key", "") ?: return
+        val key = ctx.getSharedPreferences("p", Context.MODE_PRIVATE)
+            .getString("key", "")
+            ?.trim()
+            .orEmpty()
+
+        if (key.isBlank() || command.isBlank()) {
+            return
+        }
+
         Thread {
-            val log = StringBuilder()
-            for (step in 1..15) {
-                val svc = ControlService.i ?: return@Thread
-                val screen = svc.dump()
-                val prompt = "Command: $command\nDone so far:\n$log\nScreen:\n$screen"
-                val reply = ask(key, prompt) ?: return@Thread
-                val act = try {
-                    JSONObject(reply.substring(reply.indexOf('{'), reply.lastIndexOf('}') + 1))
-                } catch (e: Exception) { return@Thread }
-                val a = act.optString("a")
-                if (a == "done") return@Thread
-                val ok = exec(ctx, svc, a, act)
-                log.append("$step. $act -> ${if (ok) "ok" else "failed"}\n")
-                Thread.sleep(1200)
+            try {
+                val log = StringBuilder()
+
+                for (step in 1..15) {
+                    val service = ControlService.i ?: return@Thread
+                    val screen = service.dump()
+
+                    val prompt = """
+Command: $command
+
+Completed actions:
+$log
+
+Current screen:
+$screen
+
+Choose the next action as JSON.
+""".trimIndent()
+
+                    val reply = ask(key, prompt) ?: return@Thread
+                    val action = parseAction(reply) ?: return@Thread
+
+                    val name = action.optString("a")
+
+                    if (name == "done") {
+                        return@Thread
+                    }
+
+                    val success = execute(ctx, service, name, action)
+
+                    log.append("$step. $action -> ")
+                        .append(if (success) "ok" else "failed")
+                        .append('\n')
+
+                    Thread.sleep(1000L)
+                }
+            } catch (_: Exception) {
+                // Prevent an uncaught exception from crashing this worker.
             }
         }.start()
     }
 
-    private fun exec(ctx: Context, s: ControlService, a: String, j: JSONObject): Boolean {
-        val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        return when (a) {
-            "open_app" -> s.openApp(j.optString("name"))
-            "tap" -> s.tap(j.optString("text"))
-            "type" -> s.type(j.optString("text"))
-            "enter" -> s.enter()
-            "scroll" -> s.scroll(j.optString("dir") == "down")
-            "back" -> s.back()
-            "home" -> s.home()
-            "alarm" -> s.alarm(j.optInt("hour"), j.optInt("minute"), j.optString("label"))
-            "volume" -> {
-                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
-                    if (j.optString("dir") == "up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
-                    AudioManager.FLAG_SHOW_UI)
-                true
-            }
-            "media" -> {
-                val code = when (j.optString("cmd")) {
-                    "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
-                    "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
-                    "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
-                    else -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+    private fun execute(
+        ctx: Context,
+        service: ControlService,
+        action: String,
+        data: JSONObject
+    ): Boolean {
+        val audio = ctx.getSystemService(Context.AUDIO_SERVICE)
+            as AudioManager
+
+        return try {
+            when (action) {
+                "open_app" ->
+                    service.openApp(data.optString("name"))
+
+                "tap" ->
+                    service.tap(data.optString("text"))
+
+                "type" ->
+                    service.type(data.optString("text"))
+
+                "enter" ->
+                    service.enter()
+
+                "scroll" ->
+                    service.scroll(data.optString("dir") == "down")
+
+                "back" ->
+                    service.back()
+
+                "home" ->
+                    service.home()
+
+                "alarm" ->
+                    service.alarm(
+                        data.optInt("hour"),
+                        data.optInt("minute"),
+                        data.optString("label")
+                    )
+
+                "volume" -> {
+                    val direction =
+                        if (data.optString("dir") == "up") {
+                            AudioManager.ADJUST_RAISE
+                        } else {
+                            AudioManager.ADJUST_LOWER
+                        }
+
+                    audio.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        direction,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    true
                 }
-                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-                audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
-                true
+
+                "media" -> {
+                    val code = when (data.optString("cmd")) {
+                        "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+                        "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+                        "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+                        "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                        else -> return false
+                    }
+
+                    audio.dispatchMediaKeyEvent(
+                        KeyEvent(KeyEvent.ACTION_DOWN, code)
+                    )
+                    audio.dispatchMediaKeyEvent(
+                        KeyEvent(KeyEvent.ACTION_UP, code)
+                    )
+                    true
+                }
+
+                else -> false
             }
-            else -> false
+        } catch (_: Exception) {
+            false
         }
     }
 
     private fun ask(key: String, prompt: String): String? {
-    return try {
-        val body = JSONObject()
-            .put(
-                "systemInstruction",
-                JSONObject().put(
-                    "parts",
-                    JSONArray().put(
-                        JSONObject().put("text", SYSTEM)
+        var connection: HttpURLConnection? = null
+
+        return try {
+            val requestBody = JSONObject()
+                .put(
+                    "systemInstruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(
+                            JSONObject().put("text", SYSTEM)
+                        )
                     )
                 )
-            )
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put(
-                            "parts",
-                            JSONArray().put(
-                                JSONObject().put("text", prompt)
+                .put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put(
+                                "parts",
+                                JSONArray().put(
+                                    JSONObject().put("text", prompt)
+                                )
                             )
-                        )
+                    )
                 )
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("responseMimeType", "application/json")
+                        .put("temperature", 0.2)
+                        .put("maxOutputTokens", 300)
+                )
+
+            connection = URL("$API_URL?key=$key")
+                .openConnection() as HttpURLConnection
+
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
+            connection.doOutput = true
+
+            connection.setRequestProperty(
+                "Content-Type",
+                "application/json; charset=UTF-8"
             )
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("responseMimeType", "application/json")
-                    .put("maxOutputTokens", 300)
-            )
 
-        val url = URL(
-            "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
-        )
+            connection.outputStream.use { output ->
+                output.write(requestBody.toString().toByteArray(Charsets.UTF_8))
+            }
 
-        val c = url.openConnection() as HttpURLConnection
-        c.requestMethod = "POST"
-        c.setRequestProperty("x-goog-api-key", key)
-        c.setRequestProperty("Content-Type", "application/json")
-        c.connectTimeout = 15000
-        c.readTimeout = 30000
-        c.doOutput = true
+            val status = connection.responseCode
 
-        c.outputStream.use {
-            it.write(body.toString().toByteArray(Charsets.UTF_8))
+            val stream = if (status in 200..299) {
+                connection.inputStream
+            } else {
+                connection.errorStream
+            } ?: return null
+
+            val responseText = stream.bufferedReader().use {
+                it.readText()
+            }
+
+            if (status !in 200..299) {
+                return null
+            }
+
+            val response = JSONObject(responseText)
+            val candidates = response.optJSONArray("candidates")
+                ?: return null
+
+            val parts = candidates.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?: return null
+
+            parts.optJSONObject(0)?.optString("text")
+                ?.takeIf { it.isNotBlank() && it != "null" }
+
+        } catch (_: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
         }
+    }
 
-        val status = c.responseCode
-        val stream = if (status in 200..299) {
-            c.inputStream
-        } else {
-            c.errorStream
+    private fun parseAction(reply: String): JSONObject? {
+        return try {
+            val start = reply.indexOf('{')
+            val end = reply.lastIndexOf('}')
+
+            if (start < 0 || end <= start) {
+                null
+            } else {
+                JSONObject(reply.substring(start, end + 1))
+            }
+        } catch (_: Exception) {
+            null
         }
-
-        val response = stream?.bufferedReader()?.use {
-            it.readText()
-        } ?: return null
-
-        if (status !in 200..299) {
-            android.util.Log.e(
-                "JarvisAgent",
-                "Gemini HTTP $status: $response"
-            )
-            return null
-        }
-
-        JSONObject(response)
-            .getJSONArray("candidates")
-            .getJSONObject(0)
-            .getJSONObject("content")
-            .getJSONArray("parts")
-            .getJSONObject(0)
-            .getString("text")
-
-    } catch (e: Exception) {
-        android.util.Log.e(
-            "JarvisAgent",
-            "Gemini request failed",
-            e
-        )
-        null
     }
 }
