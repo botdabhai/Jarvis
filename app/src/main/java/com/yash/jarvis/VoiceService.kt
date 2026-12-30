@@ -1,11 +1,13 @@
 
 package com.yash.jarvis
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -13,20 +15,23 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.content.Context
 import android.util.Log
+import java.util.Locale
+import kotlin.concurrent.thread
 
 class VoiceService : Service() {
 
-    private var recognizer: SpeechRecognizer? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
     private var listening = false
-    private var restarting = false
+    private var stopped = false
+    private var busy = false
+    private var retryCount = 0
 
     companion object {
+        private const val TAG = "JarvisVoice"
         private const val CHANNEL_ID = "jarvis_voice"
         private const val NOTIFICATION_ID = 1001
-        private const val TAG = "JarvisVoice"
     }
 
     override fun onCreate() {
@@ -39,83 +44,126 @@ class VoiceService : Service() {
         flags: Int,
         startId: Int
     ): Int {
-        startForeground(
-            NOTIFICATION_ID,
-            buildNotification("Jarvis is starting")
-        )
+        stopped = false
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateNotification("Speech recognition unavailable")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
             stopSelf()
             return START_NOT_STICKY
         }
 
-        handler.post {
-            startListening()
-        }
+        startForeground(
+            NOTIFICATION_ID,
+            notification("Starting voice recognition")
+        )
 
-        return START_STICKY
+        handler.post { startListening() }
+
+        return START_NOT_STICKY
     }
 
     private fun startListening() {
-        if (listening || restarting) return
+        if (stopped || listening || busy) return
 
-        if (checkSelfPermission(
-                android.Manifest.permission.RECORD_AUDIO
-            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            updateNotification("Microphone permission required")
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            update("ERROR: Speech recognition unavailable")
             stopSelf()
             return
         }
 
         try {
             recognizer?.destroy()
-
             recognizer = SpeechRecognizer.createSpeechRecognizer(this)
 
             recognizer?.setRecognitionListener(
                 object : RecognitionListener {
-
-                    override fun onReadyForSpeech(params: android.os.Bundle?) {
+                    override fun onReadyForSpeech(
+                        params: android.os.Bundle?
+                    ) {
                         listening = true
-                        restarting = false
-                        updateNotification("Listening for Jarvis")
+                        retryCount = 0
+                        update("Listening — say Jarvis")
                     }
 
                     override fun onBeginningOfSpeech() {
-                        updateNotification("Speech detected")
+                        update("Speech detected")
                     }
 
                     override fun onRmsChanged(rmsdB: Float) {}
-
                     override fun onBufferReceived(buffer: ByteArray?) {}
 
                     override fun onEndOfSpeech() {
                         listening = false
-                        updateNotification("Processing speech")
+                        update("Processing speech")
                     }
 
                     override fun onError(error: Int) {
                         listening = false
-                        scheduleRestart()
+                        Log.w(TAG, "Speech error code: $error")
+
+                        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                            update("ERROR: Microphone permission denied")
+                            stopSelf()
+                            return
+                        }
+
+                        val message = when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH ->
+                                "No speech recognized"
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                                "Speech timeout"
+                            SpeechRecognizer.ERROR_NETWORK ->
+                                "Speech service network error"
+                            SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                                "Speech service timeout"
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+                                "Speech recognizer busy"
+                            else -> "Speech error code $error"
+                        }
+
+                        update("$message — retrying")
+                        scheduleRetry()
                     }
 
                     override fun onResults(results: android.os.Bundle?) {
                         listening = false
 
-                        val matches = results?.getStringArrayList(
+                        val words = results?.getStringArrayList(
                             SpeechRecognizer.RESULTS_RECOGNITION
                         )
 
-                        val command = matches?.firstOrNull()?.trim()
+                        val spoken = words?.firstOrNull()?.trim().orEmpty()
 
-                        if (!command.isNullOrBlank()) {
-                            Log.d(TAG, "Recognized: $command")
-                            handleCommand(command)
-                        } else {
-                            scheduleRestart()
+                        if (spoken.isBlank()) {
+                            update("No speech recognized")
+                            scheduleRetry()
+                            return
                         }
+
+                        Log.i(TAG, "Recognized speech: $spoken")
+
+                        if (!spoken.startsWith("jarvis", true)) {
+                            update("Heard: $spoken — say Jarvis first")
+                            scheduleRetry()
+                            return
+                        }
+
+                        val command = spoken
+                            .replaceFirst(
+                                Regex("^jarvis[\\s,.:]*", RegexOption.IGNORE_CASE),
+                                ""
+                            )
+                            .trim()
+
+                        if (command.isBlank()) {
+                            update("Heard Jarvis — say your command")
+                            scheduleRetry()
+                            return
+                        }
+
+                        executeCommand(command)
                     }
 
                     override fun onPartialResults(
@@ -129,76 +177,73 @@ class VoiceService : Service() {
                 }
             )
 
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            val speechIntent = Intent(
+                RecognizerIntent.ACTION_RECOGNIZE_SPEECH
+            ).apply {
                 putExtra(
                     RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
                 )
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE,
+                    Locale.getDefault().toLanguageTag()
+                )
+                putExtra(
+                    RecognizerIntent.EXTRA_PARTIAL_RESULTS,
+                    false
+                )
             }
 
+            recognizer?.startListening(speechIntent)
             listening = true
-            recognizer?.startListening(intent)
-
         } catch (e: Exception) {
             listening = false
-            Log.e(TAG, "Listening failed", e)
-            scheduleRestart()
+            Log.e(TAG, "Could not start recognition", e)
+            update("ERROR: ${e.message ?: "Cannot start microphone"}")
+            scheduleRetry()
         }
     }
 
-    private fun handleCommand(command: String) {
-        val normalized = command.lowercase()
+    private fun executeCommand(command: String) {
+        busy = true
+        update("Executing: $command")
 
-        if (!normalized.startsWith("jarvis")) {
-            updateNotification("Say Jarvis followed by a command")
-            scheduleRestart()
-            return
-        }
-
-        val actualCommand = command.substringAfter(
-            "jarvis",
-            ""
-        ).trim()
-
-        if (actualCommand.isBlank()) {
-            updateNotification("Jarvis heard you. Say a command.")
-            scheduleRestart()
-            return
-        }
-
-        updateNotification("Executing: $actualCommand")
-
-        Thread {
+        thread {
             try {
-                Agent.run(applicationContext, actualCommand)
+                Agent.run(applicationContext, command)
+
                 handler.post {
-                    updateNotification("Command completed")
-                    scheduleRestart()
+                    busy = false
+                    update("Command processed")
+                    scheduleRetry()
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Command failed", e)
+                Log.e(TAG, "Command execution failed", e)
+
                 handler.post {
-                    updateNotification("Command failed: check logs")
-                    scheduleRestart()
+                    busy = false
+                    update("ERROR: ${e.message ?: "Command failed"}")
+                    scheduleRetry()
                 }
             }
-        }.start()
+        }
     }
 
-    private fun scheduleRestart() {
-        if (restarting) return
+    private fun scheduleRetry() {
+        if (stopped || busy) return
 
-        restarting = true
-        listening = false
+        handler.removeCallbacks(retryRunnable)
+        retryCount++
 
-        handler.removeCallbacksAndMessages(null)
+        val delay = minOf(1000L * retryCount, 5000L)
 
-        handler.postDelayed({
-            restarting = false
+        handler.postDelayed(retryRunnable, delay)
+    }
+
+    private val retryRunnable = Runnable {
+        if (!stopped && !busy) {
             startListening()
-        }, 1200)
+        }
     }
 
     private fun createNotificationChannel() {
@@ -207,48 +252,44 @@ class VoiceService : Service() {
                 CHANNEL_ID,
                 "Jarvis Voice Assistant",
                 NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Jarvis voice listening status"
-            }
-
+            )
             getSystemService(NotificationManager::class.java)
                 .createNotificationChannel(channel)
         }
     }
 
-    private fun buildNotification(message: String): Notification {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    private fun notification(message: String): Notification {
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("YASH JARVIS")
-                .setContentText(message)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setOngoing(true)
-                .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("YASH JARVIS")
-                .setContentText(message)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setOngoing(true)
-                .build()
         }
+
+        return builder
+            .setContentTitle("Yash Jarvis")
+            .setContentText(message.take(200))
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .build()
     }
 
-    private fun updateNotification(message: String) {
-        val manager =
-            getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    private fun update(message: String) {
+        Log.i(TAG, message)
 
-        manager.notify(
-            NOTIFICATION_ID,
-            buildNotification(message)
-        )
+        val manager = getSystemService(
+            NOTIFICATION_SERVICE
+        ) as NotificationManager
+
+        manager.notify(NOTIFICATION_ID, notification(message))
     }
 
     override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
+        stopped = true
         listening = false
-        restarting = false
+        busy = false
+
+        handler.removeCallbacksAndMessages(null)
 
         recognizer?.cancel()
         recognizer?.destroy()
