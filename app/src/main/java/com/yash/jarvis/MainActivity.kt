@@ -7,250 +7,346 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
-import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
+import android.content.Context
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
 
-    private lateinit var apiKey: EditText
     private lateinit var status: TextView
-    private lateinit var lastCommand: TextView
-    private lateinit var startButton: Button
+    private lateinit var apiStatus: TextView
+    private lateinit var keyInput: EditText
+    private lateinit var commandStatus: TextView
 
-    private val bg = Color.rgb(16, 19, 26)
-    private val panel = Color.rgb(30, 35, 45)
-    private val green = Color.rgb(80, 220, 155)
-    private val white = Color.WHITE
-    private val muted = Color.rgb(165, 175, 190)
+    private val prefs by lazy {
+        getSharedPreferences("p", Context.MODE_PRIVATE)
+    }
+
+    private val model = "gemini-2.5-flash"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val prefs = getSharedPreferences("p", MODE_PRIVATE)
+        window.statusBarColor = Color.rgb(12, 14, 22)
+        window.navigationBarColor = Color.rgb(12, 14, 22)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(28), dp(22), dp(20))
-            setBackgroundColor(bg)
+            setPadding(dp(22), dp(24), dp(22), dp(24))
+            setBackgroundColor(Color.rgb(12, 14, 22))
         }
 
         val scroll = ScrollView(this)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
+        scroll.addView(root)
+        setContentView(scroll)
 
-        val title = TextView(this).apply {
-            text = "YASH JARVIS"
-            textSize = 27f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(white)
-            gravity = Gravity.CENTER
-        }
-        content.addView(title, matchWrap())
+        val title = text("YASH JARVIS", 28, Color.WHITE, true)
+        root.addView(title)
+        root.addView(text("PERSONAL AI ASSISTANT", 12, 0xFF8E9AB5.toInt()))
 
-        val subtitle = TextView(this).apply {
-            text = "PERSONAL AI ASSISTANT"
-            textSize = 12f
-            letterSpacing = 0.18f
-            setTextColor(green)
-            gravity = Gravity.CENTER
-        }
-        content.addView(subtitle, matchWrap())
-        addSpace(content, 34)
+        root.addView(space(24))
+        root.addView(text("SYSTEM STATUS", 13, 0xFF8E9AB5.toInt(), true))
 
-        content.addView(section("GEMINI API KEY"), matchWrap())
+        status = text("●  READY", 17, 0xFFFFC857.toInt(), true)
+        root.addView(status)
+        root.addView(space(12))
 
-        apiKey = EditText(this).apply {
-            hint = "Paste your Google Gemini API key"
-            setHintTextColor(muted)
-            setTextColor(white)
-            textSize = 14f
+        apiStatus = text("API: NOT TESTED", 15, Color.LTGRAY)
+        root.addView(apiStatus)
+
+        commandStatus = text("Command: None", 14, Color.LTGRAY)
+        root.addView(commandStatus)
+        root.addView(space(24))
+
+        root.addView(text("GEMINI API KEY", 13, 0xFF8E9AB5.toInt(), true))
+        keyInput = EditText(this).apply {
+            hint = "Paste your Gemini API key"
             setSingleLine(true)
-            inputType = 0x00000081
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            setBackgroundColor(panel)
+            inputType = 129
+            setTextColor(Color.WHITE)
+            setHintTextColor(0xFF858B9B.toInt())
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setBackgroundColor(0xFF202534.toInt())
             setText(prefs.getString("key", "") ?: "")
         }
-        content.addView(apiKey, matchWrap())
-        addSpace(content, 10)
+        root.addView(keyInput, matchWrap())
 
-        val saveButton = makeButton("SAVE GEMINI KEY")
-        content.addView(saveButton, matchWrap())
+        root.addView(space(12))
+        root.addView(makeButton("SAVE API KEY") {
+            saveKey()
+        })
 
-        addSpace(content, 28)
-        content.addView(section("SYSTEM STATUS"), matchWrap())
+        root.addView(space(10))
+        root.addView(makeButton("TEST GEMINI CONNECTION") {
+            testApi()
+        })
 
-        status = TextView(this).apply {
-            text = "● READY\nWaiting to start"
-            textSize = 15f
-            setTextColor(green)
-            setPadding(dp(16), dp(18), dp(16), dp(18))
-            setBackgroundColor(panel)
-        }
-        content.addView(status, matchWrap())
+        root.addView(space(24))
+        root.addView(text("VOICE CONTROL", 13, 0xFF8E9AB5.toInt(), true))
+        root.addView(space(10))
 
-        addSpace(content, 18)
-        content.addView(section("LAST COMMAND"), matchWrap())
+        root.addView(makeButton("START JARVIS") {
+            startJarvis()
+        })
 
-        lastCommand = TextView(this).apply {
-            text = "No command received yet"
-            textSize = 15f
-            setTextColor(white)
-            setPadding(dp(16), dp(18), dp(16), dp(18))
-            setBackgroundColor(panel)
-        }
-        content.addView(lastCommand, matchWrap())
+        root.addView(space(10))
+        root.addView(makeButton("STOP JARVIS") {
+            stopService(Intent(this, VoiceService::class.java))
+            status.text = "●  STOPPED"
+            status.setTextColor(0xFFFF7777.toInt())
+        })
 
-        addSpace(content, 24)
-
-        startButton = makeButton("START LISTENING")
-        content.addView(startButton, matchWrap())
-
-        addSpace(content, 10)
-        val stopButton = makeButton("STOP JARVIS")
-        content.addView(stopButton, matchWrap())
-
-        addSpace(content, 22)
-        val note = TextView(this).apply {
-            text = "Gemini API access and phone-control permissions are required."
-            textSize = 12f
-            setTextColor(muted)
-            gravity = Gravity.CENTER
-        }
-        content.addView(note, matchWrap())
-
-        scroll.addView(content)
+        root.addView(space(22))
         root.addView(
-            scroll,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            text(
+                "Test the API before starting voice control. " +
+                    "A successful build does not confirm API connectivity.",
+                13,
+                0xFF9DA6B9.toInt()
             )
         )
-        setContentView(root)
+    }
 
-        saveButton.setOnClickListener {
-            val key = apiKey.text.toString().trim()
+    private fun saveKey(): Boolean {
+        val key = keyInput.text.toString().trim()
 
-            if (key.isEmpty()) {
-                apiKey.error = "Enter your Gemini API key"
-                return@setOnClickListener
-            }
-
-            prefs.edit().putString("key", key).apply()
-            status.text = "● KEY SAVED\nAPI connection not tested yet"
-            status.setTextColor(green)
-            Toast.makeText(this, "Gemini key saved", Toast.LENGTH_SHORT).show()
+        if (key.isBlank()) {
+            apiStatus.text = "API: KEY REQUIRED"
+            apiStatus.setTextColor(0xFFFF7777.toInt())
+            return false
         }
 
-        startButton.setOnClickListener {
-            val key = apiKey.text.toString().trim()
+        prefs.edit().putString("key", key).apply()
+        apiStatus.text = "API: KEY SAVED — NOT TESTED"
+        apiStatus.setTextColor(0xFFFFC857.toInt())
+        hideKeyboard()
+        return true
+    }
 
-            if (key.isEmpty()) {
-                status.text = "● ERROR\nSave your Gemini API key first"
-                status.setTextColor(Color.RED)
-                return@setOnClickListener
-            }
+    private fun testApi() {
+        if (!saveKey()) return
 
-            prefs.edit().putString("key", key).apply()
+        val key = prefs.getString("key", "") ?: return
 
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                requestPermissions(
-                    arrayOf(Manifest.permission.RECORD_AUDIO), 101
-                )
-                return@setOnClickListener
-            }
+        apiStatus.text = "API: CONNECTING..."
+        apiStatus.setTextColor(0xFFFFC857.toInt())
+
+        thread {
+            var connection: HttpURLConnection? = null
 
             try {
-                status.text = "● STARTING\nStarting voice service..."
-                status.setTextColor(green)
+                val endpoint =
+                    "https://generativelanguage.googleapis.com/v1beta/models/" +
+                    "$model:generateContent"
 
-                startForegroundService(
-                    Intent(this, VoiceService::class.java)
-                )
+                connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 15000
+                    readTimeout = 20000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("x-goog-api-key", key)
+                }
 
-                status.text =
-                    "● SERVICE START REQUESTED\n" +
-                    "Actual listening status is not yet confirmed."
+                val body = JSONObject()
+                    .put(
+                        "contents",
+                        org.json.JSONArray().put(
+                            JSONObject().put(
+                                "parts",
+                                org.json.JSONArray().put(
+                                    JSONObject().put(
+                                        "text",
+                                        "Reply with exactly: JARVIS_API_OK"
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    .toString()
 
-                startButton.text = "SERVICE STARTED"
+                connection.outputStream.use {
+                    it.write(body.toByteArray(Charsets.UTF_8))
+                }
+
+                val code = connection.responseCode
+                val stream = if (code in 200..299) {
+                    connection.inputStream
+                } else {
+                    connection.errorStream
+                }
+
+                val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+
+                val message = if (code in 200..299) {
+                    val json = JSONObject(response)
+                    val candidates = json.optJSONArray("candidates")
+                    val content = candidates
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                    val parts = content?.optJSONArray("parts")
+                    val answer = parts
+                        ?.optJSONObject(0)
+                        ?.optString("text", "")
+                        .orEmpty()
+
+                    if (answer.isNotBlank()) {
+                        "CONNECTED — Gemini replied"
+                    } else {
+                        "HTTP $code — Empty or unexpected response"
+                    }
+                } else {
+                    val error = try {
+                        JSONObject(response)
+                            .optJSONObject("error")
+                            ?.optString("message", "Request failed")
+                            ?: "Request failed"
+                    } catch (_: Exception) {
+                        "Request failed"
+                    }
+
+                    "HTTP $code — ${error.take(180)}"
+                }
+
+                runOnUiThread {
+                    apiStatus.text = "API: $message"
+                    apiStatus.setTextColor(
+                        if (code in 200..299 && message.startsWith("CONNECTED")) {
+                            0xFF64E6A1.toInt()
+                        } else {
+                            0xFFFF7777.toInt()
+                        }
+                    )
+                }
             } catch (e: Exception) {
-                status.text = "● ERROR\n${e.message ?: "Could not start service"}"
-                status.setTextColor(Color.RED)
+                runOnUiThread {
+                    apiStatus.text =
+                        "API ERROR: ${e.message ?: "Connection failed"}"
+                    apiStatus.setTextColor(0xFFFF7777.toInt())
+                }
+            } finally {
+                connection?.disconnect()
             }
         }
+    }
 
-        stopButton.setOnClickListener {
-            stopService(Intent(this, VoiceService::class.java))
-            status.text = "● STOPPED\nVoice service stop requested"
-            status.setTextColor(muted)
-            startButton.text = "START LISTENING"
+    private fun startJarvis() {
+        if (prefs.getString("key", "").isNullOrBlank()) {
+            status.text = "●  SAVE API KEY FIRST"
+            status.setTextColor(0xFFFF7777.toInt())
+            return
+        }
+
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.RECORD_AUDIO),
+                100
+            )
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                101
+            )
+        }
+
+        try {
+            val intent = Intent(this, VoiceService::class.java)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+
+            status.text = "●  SERVICE START REQUESTED"
+            status.setTextColor(0xFFFFC857.toInt())
+            commandStatus.text = "Command: Waiting for service"
+        } catch (e: Exception) {
+            status.text = "●  START ERROR: ${e.message}"
+            status.setTextColor(0xFFFF7777.toInt())
         }
     }
-
-    private fun section(text: String) = TextView(this).apply {
-        this.text = text
-        textSize = 12f
-        letterSpacing = 0.12f
-        typeface = Typeface.DEFAULT_BOLD
-        setTextColor(muted)
-    }
-
-    private fun makeButton(text: String) = Button(this).apply {
-        this.text = text
-        textSize = 13f
-        isAllCaps = false
-        setTextColor(white)
-        setBackgroundColor(Color.rgb(47, 91, 74))
-    }
-
-    private fun matchWrap() = LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.MATCH_PARENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT
-    )
-
-    private fun addSpace(parent: LinearLayout, height: Int) {
-        parent.addView(
-            View(this),
-            LinearLayout.LayoutParams(1, dp(height))
-        )
-    }
-
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).toInt()
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
-        super.onRequestPermissionsResult(
-            requestCode, permissions, grantResults
-        )
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
 
-        if (requestCode == 101) {
-            status.text = if (
-                grantResults.isNotEmpty() &&
+        if (requestCode == 100) {
+            if (grantResults.isNotEmpty() &&
                 grantResults[0] == PackageManager.PERMISSION_GRANTED
             ) {
-                "● MICROPHONE ALLOWED\nPress Start Listening again"
+                startJarvis()
             } else {
-                "● ERROR\nMicrophone permission denied"
+                status.text = "●  MICROPHONE PERMISSION DENIED"
+                status.setTextColor(0xFFFF7777.toInt())
             }
-            status.setTextColor(
-                if (grantResults.isNotEmpty() &&
-                    grantResults[0] == PackageManager.PERMISSION_GRANTED
-                ) green else Color.RED
-            )
         }
     }
+
+    private fun hideKeyboard() {
+        val manager = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        manager.hideSoftInputFromWindow(keyInput.windowToken, 0)
+        keyInput.clearFocus()
+    }
+
+    private fun text(
+        value: String,
+        size: Int,
+        color: Int,
+        bold: Boolean = false
+    ) = TextView(this).apply {
+        text = value
+        textSize = size.toFloat()
+        setTextColor(color)
+        if (bold) setTypeface(null, Typeface.BOLD)
+        setPadding(0, dp(5), 0, dp(5))
+    }
+
+    private fun space(height: Int) = android.view.View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(
+            1,
+            dp(height)
+        )
+    }
+
+    private fun makeButton(label: String, action: () -> Unit) =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xFF303B55.toInt())
+            setOnClickListener { action() }
+            layoutParams = matchWrap()
+        }
+
+    private fun matchWrap() = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT
+    )
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 }
