@@ -34,7 +34,7 @@ class MainActivity : Activity() {
         getSharedPreferences("p", Context.MODE_PRIVATE)
     }
 
-    private const val MODEL = "gemini-3.5-flash-lite"
+    private val model = "gemini-3.5-flash-lite"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
