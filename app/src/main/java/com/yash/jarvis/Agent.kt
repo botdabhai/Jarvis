@@ -9,7 +9,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object Agent {
-    private const val MODEL = "claude-sonnet-4-5"
+    private const val MODEL = "gemini-2.5-flash"
 
     private const val SYSTEM = """You control an Android phone for the user. You get his spoken command, 
 what you did so far, and the current screen as text. Reply with ONE JSON object only, no other text.
@@ -81,21 +81,86 @@ unless the user clearly asked. When the task is finished reply with done."""
     }
 
     private fun ask(key: String, prompt: String): String? {
-        return try {
-            val body = JSONObject()
-                .put("model", MODEL)
-                .put("max_tokens", 300)
-                .put("system", SYSTEM)
-                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", prompt)))
-            val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
-            c.requestMethod = "POST"
-            c.setRequestProperty("x-api-key", key)
-            c.setRequestProperty("anthropic-version", "2023-06-01")
-            c.setRequestProperty("content-type", "application/json")
-            c.doOutput = true
-            c.outputStream.write(body.toString().toByteArray())
-            val res = c.inputStream.bufferedReader().readText()
-            JSONObject(res).getJSONArray("content").getJSONObject(0).getString("text")
-        } catch (e: Exception) { null }
+    return try {
+        val body = JSONObject()
+            .put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(
+                        JSONObject().put("text", SYSTEM)
+                    )
+                )
+            )
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put(
+                            "parts",
+                            JSONArray().put(
+                                JSONObject().put("text", prompt)
+                            )
+                        )
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("responseMimeType", "application/json")
+                    .put("maxOutputTokens", 300)
+            )
+
+        val url = URL(
+            "https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
+        )
+
+        val c = url.openConnection() as HttpURLConnection
+        c.requestMethod = "POST"
+        c.setRequestProperty("x-goog-api-key", key)
+        c.setRequestProperty("Content-Type", "application/json")
+        c.connectTimeout = 15000
+        c.readTimeout = 30000
+        c.doOutput = true
+
+        c.outputStream.use {
+            it.write(body.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        val status = c.responseCode
+        val stream = if (status in 200..299) {
+            c.inputStream
+        } else {
+            c.errorStream
+        }
+
+        val response = stream?.bufferedReader()?.use {
+            it.readText()
+        } ?: return null
+
+        if (status !in 200..299) {
+            android.util.Log.e(
+                "JarvisAgent",
+                "Gemini HTTP $status: $response"
+            )
+            return null
+        }
+
+        JSONObject(response)
+            .getJSONArray("candidates")
+            .getJSONObject(0)
+            .getJSONObject("content")
+            .getJSONArray("parts")
+            .getJSONObject(0)
+            .getString("text")
+
+    } catch (e: Exception) {
+        android.util.Log.e(
+            "JarvisAgent",
+            "Gemini request failed",
+            e
+        )
+        null
     }
 }
