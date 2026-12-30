@@ -34,7 +34,9 @@ class VoiceService : Service() {
                 }
                 restart()
             }
-            override fun onError(e: Int) = restart()
+            override fun onError(e: Int) {
+                restart()
+            }
             override fun onReadyForSpeech(p: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(v: Float) {}
