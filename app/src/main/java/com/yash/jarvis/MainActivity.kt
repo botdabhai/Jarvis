@@ -73,7 +73,7 @@ class MainActivity : Activity() {
             setHintTextColor(muted)
             setTextColor(white)
             textSize = 14f
-            singleLine = true
+            setSingleLine(true)
             inputType = 0x00000081
             setPadding(dp(14), dp(12), dp(14), dp(12))
             setBackgroundColor(panel)
